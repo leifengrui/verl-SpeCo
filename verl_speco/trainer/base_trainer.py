@@ -4709,6 +4709,18 @@ class DrafterBaseTrainer:
                 full_loss_mask[:] = 1.0
 
             target_logprobs_item = None
+            window_mask = batch.get("speco_window_loss_mask")
+            if window_mask is not None:
+                if (
+                    not torch.is_tensor(window_mask)
+                    or window_mask.dtype != torch.bool
+                    or window_mask.shape != cpu_input_ids.shape
+                ):
+                    raise ValueError(
+                        "Rollout window loss mask must match the input IDs"
+                    )
+                full_loss_mask.copy_(window_mask[i])
+
             target_start = None
             target_end = None
             if cpu_target_logprobs is not None:
@@ -5829,6 +5841,7 @@ class DrafterBaseTrainer:
             or not (
                 training.get("collect_hidden_states_from_old_logprob", False)
                 or training.get("collect_hidden_states_from_sgl", False)
+                or training.get("collect_hidden_states_from_rollout", False)
             )
         ):
             return
@@ -8073,7 +8086,9 @@ class DrafterBaseTrainer:
             training_cfg.get("collect_hidden_states_from_old_logprob", False)
         )
         if not (
-            collect_hidden_states_from_sgl or collect_hidden_states_from_old_logprob
+            collect_hidden_states_from_sgl
+            or collect_hidden_states_from_old_logprob
+            or training_cfg.get("collect_hidden_states_from_rollout", False)
         ):
             logger.debug(
                 f"[DrafterTrainer rank {self.rank}] Skipping training step {step} "

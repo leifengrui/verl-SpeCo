@@ -70,7 +70,34 @@ def validate_v1_training_config(config) -> None:
             "verl V1 online SPECO training currently requires "
             "collect_hidden_states_from_sgl=false; use old-logprob collection"
         )
-    if not bool(training.get("collect_hidden_states_from_old_logprob", False)):
+    rollout_capture = bool(training.get("collect_hidden_states_from_rollout", False))
+    oldlogprob_capture = bool(
+        training.get("collect_hidden_states_from_old_logprob", False)
+    )
+    if rollout_capture:
+        import os
+
+        if (
+            str(drafter.get("speculative_algorithm", "")).upper() != "DSPARK"
+            or mode != "colocate_async"
+            or local_updates != 1
+            or bubble
+            or oldlogprob_capture
+            or not training.get("use_data_buffer", False)
+            or training.get("use_logits", False)
+            or int(training.get("sample_last_n_steps", 0)) != 1
+            or int(training.get("training_interval_steps", 0)) != 2
+            or int(training.get("collect_interval_steps", 1)) != 1
+            or int(training.get("dspark_block_size", 7)) != 16
+            or (training.get("packing") or {}).get("enable", False)
+            or not os.getenv("SPECO_ONLINE_ROLLOUT_HIDDEN_DIR")
+            or int(os.getenv("SPECO_ONLINE_ROLLOUT_HIDDEN_INTERVAL", "1")) != 1
+        ):
+            raise ValueError(
+                "Rollout windows require colocate_async DSpark, one local update, "
+                "two-step training with one history step, and the capture spool"
+            )
+    elif not oldlogprob_capture:
         raise ValueError(
             "verl V1 online SPECO training requires "
             "training.collect_hidden_states_from_old_logprob=true; use --config-name=speco_v1_trainer or set the option explicitly"

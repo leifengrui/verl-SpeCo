@@ -110,6 +110,7 @@ class DSparkTrainingModel(DFlashTrainingModel):
         debug_log_interval: int = 100,
         verifier_norm: Optional[torch.nn.Module] = None,
         target_hidden_clip_value: Optional[float] = None,
+        rollout_prefix_windows: bool = False,
     ):
         super().__init__(
             draft_model=draft_model,
@@ -135,6 +136,8 @@ class DSparkTrainingModel(DFlashTrainingModel):
             if verifier_norm is not None
             else None
         )
+        self.rollout_prefix_windows = rollout_prefix_windows
+        self.min_anchor_gap = self.block_size
         self.target_hidden_clip_value = target_hidden_clip_value
         self.l1_loss_alpha = float(l1_loss_alpha)
         self.lk_loss_alpha = float(lk_loss_alpha)
@@ -232,6 +235,63 @@ class DSparkTrainingModel(DFlashTrainingModel):
         self._distribution_loss_by_device[device_key] = use_fused
         return use_fused
 
+    def _sample_window_anchors(self, context_len, loss_mask, next_token_loss_mask):
+        """Sample complete response blocks with a bounded gap between anchors."""
+        bsz = loss_mask.shape[0]
+        device = loss_mask.device
+        labels = loss_mask if next_token_loss_mask is None else next_token_loss_mask
+        label_shift = int(next_token_loss_mask is None)
+        last_anchor = min(context_len, labels.shape[1] - label_shift) - self.block_size
+        if last_anchor < 0:
+            shape = (bsz, self.num_anchors)
+            return torch.zeros(shape, dtype=torch.long, device=device), torch.zeros(
+                shape, dtype=torch.bool, device=device
+            )
+        positions = torch.arange(last_anchor + 1, device=device)
+        valid = loss_mask[:, positions] > 0.5
+        for offset in range(label_shift, label_shift + self.block_size):
+            valid = valid & (labels[:, positions + offset] > 0.5)
+
+        def right_limits(gap):
+            limits = []
+            upper = torch.full_like(gap, last_anchor)
+            for _ in range(self.num_anchors):
+                upper = torch.where(
+                    valid & (positions <= upper[:, None]), positions, -1
+                ).amax(dim=1)
+                limits.append(upper)
+                upper = upper - gap
+            return limits
+
+        # Reserve enough room to the right and preserve the configured gap when it fits.
+        gap = torch.full((bsz,), self.min_anchor_gap, device=device, dtype=torch.long)
+        latest = right_limits(gap)
+        relax = ((loss_mask > 0.5).sum(dim=1) < 512) & (latest[-1] < 0)
+        candidate_count = valid.sum(dim=1)
+        short_gap = ((candidate_count - 1) // max(self.num_anchors - 1, 1)).clamp(
+            1, self.min_anchor_gap
+        )
+        gap = torch.where(relax, short_gap, gap)
+        latest = [
+            torch.where(relax, short, normal)
+            for short, normal in zip(right_limits(gap), latest, strict=True)
+        ]
+        selected = []
+        active = []
+        lower = torch.zeros_like(gap)
+        for upper in reversed(latest):
+            eligible = (
+                valid & (positions >= lower[:, None]) & (positions <= upper[:, None])
+            )
+            has_anchor = eligible.any(dim=1)
+            random_scores = torch.rand(valid.shape, device=device)
+            index = torch.where(eligible, random_scores, 2.0).argmin(dim=1)
+            anchor = positions[index]
+            selected.append(torch.where(has_anchor, anchor, 0))
+            active.append(has_anchor)
+            lower = torch.where(has_anchor, anchor + gap, lower)
+        return torch.stack(selected, dim=1), torch.stack(active, dim=1)
+
     def _sample_anchor_positions(
         self,
         seq_len: int,
@@ -240,6 +300,10 @@ class DSparkTrainingModel(DFlashTrainingModel):
         document_ids: Optional[torch.Tensor] = None,
         next_token_loss_mask: Optional[torch.Tensor] = None,
     ):
+        if self.rollout_prefix_windows:
+            if document_ids is not None:
+                raise ValueError("DSpark rollout windows require unpacked samples")
+            return self._sample_window_anchors(seq_len, loss_mask, next_token_loss_mask)
         bsz = loss_mask.shape[0]
         uses_aligned_next_tokens = next_token_loss_mask is not None
         num_candidates = max(seq_len if uses_aligned_next_tokens else seq_len - 1, 0)
@@ -848,7 +912,9 @@ class DSparkTrainingModel(DFlashTrainingModel):
             ctx_len=seq_len,
             block_size=self.block_size,
             device=device,
-            windows=_resolve_sliding_windows(self.draft_model.config),
+            windows=[2048]
+            if self.rollout_prefix_windows
+            else _resolve_sliding_windows(self.draft_model.config),
             document_ids=document_ids,
         )
 
@@ -2052,6 +2118,9 @@ class DSparkTrainerBackend(DFlashTrainerBackend):
             )
         clip = training_cfg.get("hidden_state_clip_value", 1.0e4)
         return DSparkTrainingModel(
+            rollout_prefix_windows=bool(
+                training_cfg.get("collect_hidden_states_from_rollout", False)
+            ),
             draft_model=draft_model,
             verifier_norm=verifier_norm,
             target_hidden_clip_value=float(clip)

@@ -5746,6 +5746,10 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         if callable(_orig_sleep):
 
             def _speco_sleep_hook(*args, **kwargs):
+                runner = getattr(instance, "model_runner", None)
+                collector = getattr(runner, "_speco_online_rollout_collector", None)
+                if collector:
+                    collector.drain()
                 level = kwargs.get("level", args[0] if args else 1)
                 if int(level) == 2:
                     saved = instance._speco_prepare_draft_for_sleep(level)

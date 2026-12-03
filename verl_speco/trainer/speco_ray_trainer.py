@@ -1591,9 +1591,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         training_cfg = self._speco_drafter_training_config()
         source_enabled = bool(
             training_cfg.get(
-                "collect_hidden_states_from_sgl"
-                if source is DrafterCollectionSource.SGLANG
-                else "collect_hidden_states_from_old_logprob",
+                {
+                    DrafterCollectionSource.SGLANG: "collect_hidden_states_from_sgl",
+                    DrafterCollectionSource.ROLLOUT: "collect_hidden_states_from_rollout",
+                }.get(source, "collect_hidden_states_from_old_logprob"),
                 False,
             )
         )

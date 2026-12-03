@@ -1474,6 +1474,7 @@ class SpecoWorker(Worker):
                 "target_logprobs_position_start",
                 "target_logprobs_position_end",
                 "global_step",
+                "speco_window_loss_mask",
                 "source_replica_rank",
                 "_speco_global_sample_id",
             ):
@@ -1631,6 +1632,7 @@ class SpecoWorker(Worker):
                 "target_logprobs_position_start",
                 "target_logprobs_position_end",
                 "global_step",
+                "speco_window_loss_mask",
             ):
                 if key in sample:
                     batch[key] = sample[key]
@@ -1769,7 +1771,9 @@ class SpecoWorker(Worker):
         }
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_global_step(self, global_step: int):
+    def set_global_step(
+        self, global_step: int, *, report_rollout_windows: bool = False
+    ):
         if (
             not self.enable_drafter
             or not self.in_drafter_train_group
@@ -1778,11 +1782,14 @@ class SpecoWorker(Worker):
             return
         if global_step is None:
             return
-        if self.last_global_step == global_step:
-            return
-        self.last_global_step = global_step
-        self.trainer.clear_pending_publish_state_dict()
-        self.trainer.increment_rl_step(global_step)
+        if self.last_global_step != global_step:
+            self.last_global_step = global_step
+            self.trainer.clear_pending_publish_state_dict()
+            self.trainer.increment_rl_step(global_step)
+        if report_rollout_windows:
+            return self.replica_rank, self.trainer.get_training_data_stats()[
+                "eligible_samples"
+            ]
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(
