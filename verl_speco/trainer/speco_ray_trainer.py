@@ -6537,6 +6537,20 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             return metrics, None
 
         if history_capture:
+            weight = payload.get("weight")
+            if (
+                torch.is_tensor(weight)
+                and weight.device.type == "cpu"
+                and weight.dtype == torch.bfloat16
+                and weight.ndim == 2
+                and weight.is_contiguous()
+                and payload.get("row_indices") is None
+            ):
+                from verl_speco.integration.rollout_publish import (
+                    pack_target_head_reference,
+                )
+
+                payload = pack_target_head_reference(payload, int(self.global_steps))
             payload = {**payload, "require_target_head_ack": True}
         metrics, pending = self._speco_dispatch_target_lm_head_payload(
             payload,
@@ -6972,15 +6986,21 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 else {"fallback_reason": "worker_metadata_missing"},
             )
         referenced = isinstance(payload, dict) and "target_head_ref" in payload
-        if referenced and not self._speco_rollout_idle_worker_enabled():
-            raise RuntimeError("Reference head dispatch is restricted to Bubble")
-        if referenced and (
-            target_version is None
-            or payload.get("target_version") != int(target_version)
-        ):
-            raise RuntimeError(
-                "Bubble target head reference does not match its quota version"
-            )
+        if referenced:
+            bubble = self._speco_rollout_idle_worker_enabled()
+            if not bubble and not self._speco_dspark_history_enabled():
+                raise RuntimeError(
+                    "Target head references require Bubble or DSpark history"
+                )
+            if target_version is None and not bubble:
+                target_version = int(self.global_steps)
+            if target_version is None or payload.get("target_version") != int(
+                target_version
+            ):
+                version_kind = "quota" if bubble else "history"
+                raise RuntimeError(
+                    f"Target head reference does not match its {version_kind} version"
+                )
         # Reconstructing supervision from last hidden states requires a fresh
         # target head for every drafter backend. Stage the payload on CPU while
         # the actor updates, then apply it when the drafter activates.
@@ -7012,7 +7032,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             payload_arg, global_step=global_step_arg
         )
         dispatch_elapsed = time.perf_counter() - dispatch_started
-        if referenced:
+        if referenced and self._speco_rollout_idle_worker_enabled():
             logger.warning(
                 "[BubbleTime] target_head_reference_dispatched: target_version=%s "
                 "workers=%s bytes=%s driver_tensor_materialized=0 submit_s=%.4f",

@@ -1932,8 +1932,13 @@ class SpecoWorker(Worker):
                 )
 
         if "target_head_ref" in payload:
-            if not getattr(self.trainer, "_bubble_time_enabled", False):
-                raise RuntimeError("Reference head transport is restricted to Bubble")
+            if not (
+                getattr(self.trainer, "_bubble_time_enabled", False)
+                or getattr(self.trainer, "dspark_history_window", 0)
+            ):
+                raise RuntimeError(
+                    "Target head references require Bubble or DSpark history"
+                )
             from verl_speco.integration.rollout_publish import (
                 resolve_target_head_reference,
             )

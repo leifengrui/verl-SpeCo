@@ -819,6 +819,7 @@ class DrafterBaseTrainer:
         # when a deferred CPU snapshot is merely staged.
         self._applied_target_lm_head_weight_step: int | None = None
         self._target_lm_head_snapshots: dict[int, dict[str, Any]] = {}
+        self._parked_target_lm_head_source: torch.Tensor | None = None
         self._target_lm_head_snapshot_limit = 2
         self._protected_target_lm_head_versions: set[int] = set()
         self._active_training_reservation_id: str | None = None
@@ -3883,8 +3884,79 @@ class DrafterBaseTrainer:
             return target_lm_head.fc
         return None
 
+    @staticmethod
+    def _copy_full_target_lm_head(
+        target_weight: torch.Tensor, source_weight: torch.Tensor
+    ) -> None:
+        chunk_bytes = 256 * 1024 * 1024
+        row_bytes = max(target_weight.shape[1] * target_weight.element_size(), 1)
+        chunk_rows = max(1, chunk_bytes // row_bytes)
+        for start in range(0, target_weight.shape[0], chunk_rows):
+            end = min(start + chunk_rows, target_weight.shape[0])
+            target_weight[start:end].copy_(source_weight[start:end], non_blocking=False)
+
+    def _park_target_lm_head(self) -> bool:
+        if (
+            not self.dspark_history_window
+            or getattr(self.backend, "target_model", None) is not None
+        ):
+            return False
+        head = self._target_lm_head_module()
+        version = self._applied_target_lm_head_weight_step
+        snapshot = (
+            self._target_lm_head_snapshots.get(version) if version is not None else None
+        )
+        if (
+            type(head) is not torch.nn.Linear
+            or head.bias is not None
+            or head.weight.requires_grad
+            or head.weight.dtype != torch.float32
+            or head.weight.device.type != self.runtime_device.type
+            or snapshot is None
+            or snapshot["row_indices"] is not None
+        ):
+            return False
+        source = snapshot["weight"]
+        if (
+            source.device.type != "cpu"
+            or source.dtype != torch.bfloat16
+            or source.shape != head.weight.shape
+        ):
+            return False
+
+        if self.runtime_device.type == "npu":
+            self.device_module.synchronize()
+        # Retain the exact applied head even if history pruning drops this version.
+        head.weight = torch.nn.Parameter(
+            torch.empty_like(head.weight, device="meta"), requires_grad=False
+        )
+        self._parked_target_lm_head_source = source
+        return True
+
+    @torch.no_grad()
+    def _restore_parked_target_lm_head(self, device: torch.device | str) -> None:
+        head = self._target_lm_head_module()
+        source = self._parked_target_lm_head_source
+        if head is None or source is None:
+            raise RuntimeError("Parked target head is missing its restore source")
+        restored = torch.empty_like(head.weight, device=device)
+        self._copy_full_target_lm_head(restored, source)
+        # Make the weight visible only when every row has been restored.
+        head.weight = torch.nn.Parameter(restored, requires_grad=False)
+        self._parked_target_lm_head_source = None
+
     def _move_target_lm_head(self, device: torch.device | str) -> bool:
         """Move the backend's frozen target head to the requested device."""
+        if getattr(self, "_parked_target_lm_head_source", None) is not None:
+            if torch.device(device).type != "cpu":
+                self._restore_parked_target_lm_head(device)
+            return True
+        if (
+            torch.device(device).type == "cpu"
+            and self.runtime_device.type == "npu"
+            and self._park_target_lm_head()
+        ):
+            return True
         for attribute in ("target_model", "target_lm_head"):
             target_head = getattr(self.backend, attribute, None)
             if target_head is None:
@@ -3969,6 +4041,8 @@ class DrafterBaseTrainer:
         if lm_head is None:
             return False
 
+        if getattr(self, "_parked_target_lm_head_source", None) is not None:
+            self._restore_parked_target_lm_head(self.runtime_device)
         target_weight = lm_head.weight
         source_weight = self._pending_target_lm_head_weight
         source_row_indices = self._pending_target_lm_head_row_indices
@@ -4052,19 +4126,8 @@ class DrafterBaseTrainer:
             and source_weight.dim() == 2
         )
         if chunked_apply:
-            chunk_bytes = 256 * 1024 * 1024
-            row_bytes = max(
-                int(target_weight.shape[1]) * int(target_weight.element_size()),
-                1,
-            )
-            chunk_rows = max(1, chunk_bytes // row_bytes)
             copy_started = time.perf_counter()
-            for row_start in range(0, int(source_weight.shape[0]), chunk_rows):
-                row_end = min(row_start + chunk_rows, int(source_weight.shape[0]))
-                target_weight[row_start:row_end].copy_(
-                    source_weight[row_start:row_end],
-                    non_blocking=False,
-                )
+            self._copy_full_target_lm_head(target_weight, source_weight)
             if getattr(self, "rank", -1) == 0:
                 logger.info(
                     "[drafter target lm_head sync] deferred_npu_apply shape=%s "
@@ -8214,8 +8277,10 @@ class DrafterBaseTrainer:
                 "batch requires backward; refusing distributed backward"
             )
         token_weight = float(global_tokens.detach().float().item())
-        if not history and token_weight <= 0 and (
-            accumulation_steps == 1 or not allow_zero_accumulation
+        if (
+            not history
+            and token_weight <= 0
+            and (accumulation_steps == 1 or not allow_zero_accumulation)
         ):
             logger.warning(
                 f"[DrafterTrainer rank {self.rank}] Step {self.training_steps + 1}: "

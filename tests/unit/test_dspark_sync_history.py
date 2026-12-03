@@ -17,9 +17,9 @@ from types import SimpleNamespace
 import pytest
 
 torch = pytest.importorskip("torch")
-import torch.distributed as dist
+import torch.distributed as dist  # noqa: E402
 
-from verl_speco.trainer.data_buffer import DataBuffer, dspark_history_window
+from verl_speco.trainer.data_buffer import DataBuffer, dspark_history_window  # noqa: E402
 
 
 @pytest.mark.parametrize("make_config", [dict, SimpleNamespace])
@@ -45,6 +45,9 @@ def trainer_class(device_name):
         if isinstance(node, ast.ClassDef) and node.name == "DrafterBaseTrainer"
     )
     names = {
+        "_copy_full_target_lm_head",
+        "_park_target_lm_head",
+        "_restore_parked_target_lm_head",
         "_dspark_history_collective",
         "_filter_training_data_by_step",
         "_prune_dspark_history_heads",
@@ -70,6 +73,44 @@ def trainer_class(device_name):
     )
     exec(compile(tree, str(path), "exec", flags=__future__.annotations.compiler_flag), namespace)
     return namespace["DrafterBaseTrainer"]
+
+
+
+def test_parked_head_retains_its_exact_snapshot_through_pruning(monkeypatch):
+    trainer = trainer_class("cpu")()
+    trainer.runtime_device = torch.device("cpu")
+    trainer.dspark_history_window = 1
+    trainer.backend = SimpleNamespace()
+    head = torch.nn.Linear(2, 2, bias=False).requires_grad_(False)
+    trainer._target_lm_head_module = lambda: head
+    trainer._applied_target_lm_head_weight_step = 1
+    source = torch.tensor([[1, 2], [3, 4]], dtype=torch.bfloat16)
+    snapshot = {"weight": source, "row_indices": torch.tensor([0, 1])}
+    trainer._target_lm_head_snapshots = {1: snapshot}
+
+    assert not trainer._park_target_lm_head()
+    assert not head.weight.is_meta
+    snapshot["row_indices"] = None
+    assert trainer._park_target_lm_head()
+    assert head.weight.is_meta
+    assert trainer._parked_target_lm_head_source is source
+    trainer._target_lm_head_snapshots.clear()
+
+    def fail_copy(*args):
+        raise RuntimeError("copy failed")
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(trainer, "_copy_full_target_lm_head", fail_copy)
+        with pytest.raises(RuntimeError, match="copy failed"):
+            trainer._restore_parked_target_lm_head("cpu")
+    assert head.weight.is_meta
+    assert trainer._parked_target_lm_head_source is source
+
+    trainer._restore_parked_target_lm_head("cpu")
+    assert head.weight.dtype == torch.float32
+    assert not head.weight.requires_grad
+    torch.testing.assert_close(head.weight, source.float())
+    assert trainer._parked_target_lm_head_source is None
 
 
 def exercise_history(device, mesh=None):
