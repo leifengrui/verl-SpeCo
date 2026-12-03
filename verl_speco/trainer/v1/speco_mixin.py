@@ -1460,6 +1460,7 @@ class SpecoV1Mixin(V1BubbleMixin):
             "_speco_vllm_request_verify_rounds",
             "_speco_vllm_request_accepted_tokens",
             "_speco_vllm_request_completion_index",
+            "_speco_rollout_hidden_session",
             "_speco_vllm_request_elapsed_sec",
             "_speco_drafter_revision_min",
             "_speco_drafter_revision_max",
@@ -1522,6 +1523,16 @@ class SpecoV1Mixin(V1BubbleMixin):
             self._speco_populate_request_accept_len_records(evidence)
 
     def _compute_old_log_prob(self, batch, metrics):
+        if self._speco_online_enabled() and self._speco_drafter_training_config().get(
+            "collect_hidden_states_from_rollout", False
+        ):
+            from verl_speco.trainer.v1.online_rollout_ingest import (
+                collect_rollout_hidden,
+            )
+
+            if int(getattr(self, "local_trigger_step", 0)) == 0:
+                collect_rollout_hidden(self, batch, metrics)
+            return super()._compute_old_log_prob(batch, metrics)
         if specopd_adapter.enabled(self):
             if specopd_adapter.driver(self).update_due:
                 return specopd_adapter.old_log_prob(self, batch, metrics)

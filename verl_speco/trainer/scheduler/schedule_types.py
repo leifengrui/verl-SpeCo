@@ -169,6 +169,7 @@ class DrafterCollectionSource(str, Enum):
 
     SGLANG = "sglang"
     OLD_LOGPROB = "oldlogprob"
+    ROLLOUT = "rollout"
     TRANSFER_QUEUE = "transfer_queue"
 
 
@@ -514,6 +515,7 @@ class CollectionPlan:
         source_code = {
             DrafterCollectionSource.SGLANG: 1,
             DrafterCollectionSource.OLD_LOGPROB: 2,
+            DrafterCollectionSource.ROLLOUT: 4,
             DrafterCollectionSource.TRANSFER_QUEUE: 3,
         }[self.source]
         metrics: dict[str, float | int] = {

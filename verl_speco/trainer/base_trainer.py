@@ -718,6 +718,11 @@ class DrafterBaseTrainer:
         self.use_data_buffer = bool(
             training_cfg.get("use_data_buffer", False) or self._bubble_time_enabled
         )
+        self._collect_rollout_windows = bool(
+            self.config.rollout.drafter.training.get(
+                "collect_hidden_states_from_rollout", False
+            )
+        )
         self.dspark_history_window = dspark_history_window(
             config.rollout.drafter, sync=not self._bubble_time_enabled
         )
@@ -3528,6 +3533,14 @@ class DrafterBaseTrainer:
             for item in self.data_buffer.get_all_data()
             if item.get("target_version") is not None
         }
+        if getattr(self, "_collect_rollout_windows", False):
+            current = int(
+                self.current_rl_step if keep_version is None else keep_version
+            )
+            oldest = max(1, current - self.dspark_history_window)
+            versions.update(
+                v for v in self._target_lm_head_snapshots if oldest <= v <= current
+            )
         # A Sync training RPC holds references until it returns.
         versions.update(getattr(self, "_dspark_training_versions", ()))
         if keep_version is not None:
@@ -4710,6 +4723,18 @@ class DrafterBaseTrainer:
             else:
                 full_loss_mask[:] = 1.0
 
+            window_mask = batch.get("speco_window_loss_mask")
+            if window_mask is not None:
+                if (
+                    not torch.is_tensor(window_mask)
+                    or window_mask.shape != cpu_input_ids.shape
+                    or window_mask.dtype != torch.bool
+                ):
+                    raise ValueError(
+                        "Rollout window mask must be boolean and aligned with input IDs"
+                    )
+                full_loss_mask.copy_(window_mask[i])
+
             target_logprobs_item = None
             target_start = None
             target_end = None
@@ -5145,9 +5170,20 @@ class DrafterBaseTrainer:
 
             # 同步 DataBuffer
             data_item["step"] = int(self.current_rl_step)
-            data_item["target_version"] = int(self.current_rl_step)
+            source_step = None
+            if window_mask is not None:
+                source_step = _batch_item_int(batch.get("target_version"), i)
+                oldest = max(1, self.current_rl_step - self.dspark_history_window)
+                if (
+                    source_step is None
+                    or not oldest <= source_step <= self.current_rl_step
+                ):
+                    continue
+            data_item["target_version"] = (
+                int(self.current_rl_step) if source_step is None else source_step
+            )
             if self.use_data_buffer:
-                added = self.data_buffer.add_batch(data_item)
+                added = self.data_buffer.add_batch(data_item, source_step=source_step)
 
             # 同步 collect_data (当前步训练直接使用)
             else:
@@ -8113,7 +8149,9 @@ class DrafterBaseTrainer:
             training_cfg.get("collect_hidden_states_from_old_logprob", False)
         )
         if not (
-            collect_hidden_states_from_sgl or collect_hidden_states_from_old_logprob
+            collect_hidden_states_from_sgl
+            or collect_hidden_states_from_old_logprob
+            or training_cfg.get("collect_hidden_states_from_rollout", False)
         ):
             logger.debug(
                 f"[DrafterTrainer rank {self.rank}] Skipping training step {step} "

@@ -65,6 +65,29 @@ def validate_v1_training_config(config) -> None:
             "actor updates would mix policy/head snapshots under one quota "
             "version"
         )
+    if training.get("collect_hidden_states_from_rollout", False):
+        from os import environ
+
+        rollout = config.actor_rollout_ref.rollout
+        correction = config.algorithm.get("rollout_correction", {}) or {}
+        if (
+            str(drafter.get("speculative_algorithm", "")).upper() != "DSPARK"
+            or mode != "colocate_async"
+            or local_updates != 1
+            or bubble
+            or not rollout.get("calculate_log_probs", False)
+            or not training.get("use_data_buffer", False)
+            or training.get("use_logits", False)
+            or training.get("collect_hidden_states_from_old_logprob", False)
+            or training.get("collect_hidden_states_from_sgl", False)
+            or correction.get("bypass_mode", False)
+            or config.actor_rollout_ref.actor.policy_loss.get("loss_mode") != "vanilla"
+            or not environ.get("SPECO_ONLINE_ROLLOUT_HIDDEN_DIR")
+        ):
+            raise ValueError(
+                "Rollout windows require buffered V1 colocate_async DSpark with vanilla actor loss"
+            )
+        return
     if bool(training.get("collect_hidden_states_from_sgl", False)):
         raise ValueError(
             "verl V1 online SPECO training currently requires "

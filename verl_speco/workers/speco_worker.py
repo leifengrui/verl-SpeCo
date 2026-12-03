@@ -1473,6 +1473,8 @@ class SpecoWorker(Worker):
                 "_speco_vllm_request_elapsed_sec",
                 "target_logprobs_position_start",
                 "target_logprobs_position_end",
+                "speco_window_loss_mask",
+                "target_version",
                 "global_step",
                 "source_replica_rank",
                 "_speco_global_sample_id",
@@ -1630,6 +1632,8 @@ class SpecoWorker(Worker):
                 "target_layer_ids",
                 "target_logprobs_position_start",
                 "target_logprobs_position_end",
+                "speco_window_loss_mask",
+                "target_version",
                 "global_step",
             ):
                 if key in sample:
@@ -1769,7 +1773,9 @@ class SpecoWorker(Worker):
         }
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
-    def set_global_step(self, global_step: int):
+    def set_global_step(
+        self, global_step: int, *, report_rollout_windows: bool = False
+    ):
         if (
             not self.enable_drafter
             or not self.in_drafter_train_group
@@ -1778,11 +1784,14 @@ class SpecoWorker(Worker):
             return
         if global_step is None:
             return
-        if self.last_global_step == global_step:
-            return
-        self.last_global_step = global_step
-        self.trainer.clear_pending_publish_state_dict()
-        self.trainer.increment_rl_step(global_step)
+        if self.last_global_step != global_step:
+            self.last_global_step = global_step
+            self.trainer.clear_pending_publish_state_dict()
+            self.trainer.increment_rl_step(global_step)
+        if report_rollout_windows:
+            return self.replica_rank, self.trainer.get_training_data_stats()[
+                "eligible_samples"
+            ]
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(
@@ -2004,7 +2013,10 @@ class SpecoWorker(Worker):
         parked = trainer._parked_target_lm_head_source
         if parked is not None:
             versions.setdefault(trainer._parked_target_lm_head_version, parked.nbytes)
-        return {"node_id": ray.get_runtime_context().get_node_id(), "versions": versions}
+        return {
+            "node_id": ray.get_runtime_context().get_node_id(),
+            "versions": versions,
+        }
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def discard_dspark_history_version(self, version: int):
