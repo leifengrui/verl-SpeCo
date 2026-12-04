@@ -1591,9 +1591,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         training_cfg = self._speco_drafter_training_config()
         source_enabled = bool(
             training_cfg.get(
-                "collect_hidden_states_from_sgl"
-                if source is DrafterCollectionSource.SGLANG
-                else "collect_hidden_states_from_old_logprob",
+                {
+                    DrafterCollectionSource.SGLANG: "collect_hidden_states_from_sgl",
+                    DrafterCollectionSource.ROLLOUT: "collect_hidden_states_from_rollout",
+                }.get(source, "collect_hidden_states_from_old_logprob"),
                 False,
             )
         )
@@ -4427,8 +4428,15 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         if (
             self._speco_dspark_history_enabled()
             and not getattr(self, "_speco_drafter_frozen", False)
-            and self._speco_has_collected_drafter_samples_this_step()
-            and self._speco_last_collected_step == int(self.global_steps)
+            and (
+                self._speco_drafter_training_config().get(
+                    "collect_hidden_states_from_rollout", False
+                )
+                or (
+                    self._speco_has_collected_drafter_samples_this_step()
+                    and self._speco_last_collected_step == int(self.global_steps)
+                )
+            )
         ):
             # Export and acknowledge the immutable head before PPO can
             # mutate the actor, including on collection-only steps.

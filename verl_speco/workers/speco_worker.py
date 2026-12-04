@@ -1475,6 +1475,7 @@ class SpecoWorker(Worker):
                 "target_logprobs_position_end",
                 "global_step",
                 "source_replica_rank",
+                "target_version",
                 "_speco_global_sample_id",
             ):
                 if key in sample:

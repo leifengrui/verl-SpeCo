@@ -3527,6 +3527,16 @@ class DrafterBaseTrainer:
             for item in self.data_buffer.get_all_data()
             if item.get("target_version") is not None
         }
+        if self.config.rollout.drafter.training.get(
+            "collect_hidden_states_from_rollout", False
+        ):
+            current = int(
+                self.current_rl_step if keep_version is None else keep_version
+            )
+            oldest = max(1, current - self.dspark_history_window)
+            versions = {
+                v for v in self._target_lm_head_snapshots if oldest <= v <= current
+            }
         # A Sync training RPC holds references until it returns.
         versions.update(getattr(self, "_dspark_training_versions", ()))
         if keep_version is not None:
@@ -5080,9 +5090,23 @@ class DrafterBaseTrainer:
 
             # 同步 DataBuffer
             data_item["step"] = int(self.current_rl_step)
-            data_item["target_version"] = int(self.current_rl_step)
+            source_step = None
+            if self.config.rollout.drafter.training.get(
+                "collect_hidden_states_from_rollout", False
+            ):
+                source_step = _batch_item_int(batch.get("target_version"), i)
+                if (
+                    source_step is None
+                    or not max(1, self.current_rl_step - self.dspark_history_window)
+                    <= source_step
+                    <= self.current_rl_step
+                ):
+                    continue
+            data_item["target_version"] = (
+                int(self.current_rl_step) if source_step is None else source_step
+            )
             if self.use_data_buffer:
-                added = self.data_buffer.add_batch(data_item)
+                added = self.data_buffer.add_batch(data_item, source_step=source_step)
 
             # 同步 collect_data (当前步训练直接使用)
             else:
@@ -8010,7 +8034,9 @@ class DrafterBaseTrainer:
             training_cfg.get("collect_hidden_states_from_old_logprob", False)
         )
         if not (
-            collect_hidden_states_from_sgl or collect_hidden_states_from_old_logprob
+            collect_hidden_states_from_sgl
+            or collect_hidden_states_from_old_logprob
+            or training_cfg.get("collect_hidden_states_from_rollout", False)
         ):
             logger.debug(
                 f"[DrafterTrainer rank {self.rank}] Skipping training step {step} "
@@ -8214,8 +8240,10 @@ class DrafterBaseTrainer:
                 "batch requires backward; refusing distributed backward"
             )
         token_weight = float(global_tokens.detach().float().item())
-        if not history and token_weight <= 0 and (
-            accumulation_steps == 1 or not allow_zero_accumulation
+        if (
+            not history
+            and token_weight <= 0
+            and (accumulation_steps == 1 or not allow_zero_accumulation)
         ):
             logger.warning(
                 f"[DrafterTrainer rank {self.rank}] Step {self.training_steps + 1}: "

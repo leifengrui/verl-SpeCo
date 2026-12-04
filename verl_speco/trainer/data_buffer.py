@@ -43,7 +43,10 @@ def dspark_history_window(drafter, *, sync: bool) -> int:
         and str(config_value(drafter, "speculative_algorithm", "")).upper() == "DSPARK"
         and config_value(training, "mode", "online") == "online"
         and config_value(training, "use_data_buffer", False)
-        and config_value(training, "collect_hidden_states_from_old_logprob", False)
+        and (
+            config_value(training, "collect_hidden_states_from_old_logprob", False)
+            or config_value(training, "collect_hidden_states_from_rollout", False)
+        )
         and not config_value(training, "use_logits", False)
     ):
         return max(0, int(config_value(training, "sample_last_n_steps", 2)))
@@ -71,7 +74,9 @@ class DataBuffer:
         self.capacity_evictions = 0
         self.capacity_rejections = 0
 
-    def add_batch(self, batch: dict[str, Any]) -> bool:
+    def add_batch(
+        self, batch: dict[str, Any], *, source_step: int | None = None
+    ) -> bool:
         """Add a batch of data to the buffer.
 
         Args:
@@ -117,7 +122,7 @@ class DataBuffer:
             self.capacity_evictions += 1
             if evicted_id is not None:
                 self._global_sample_ids.discard(evicted_id)
-        batch["step"] = self._current_step
+        batch["step"] = self._current_step if source_step is None else source_step
         self.buffer.append(batch)
         if sample_id is not None:
             self._global_sample_ids.add(sample_id)

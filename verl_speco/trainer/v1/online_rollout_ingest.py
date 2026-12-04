@@ -25,21 +25,35 @@ def discard_expired_windows(root, min_revision):
     if not root.is_dir():
         return
     for directory in root.iterdir():
-        if (not directory.name.isascii() or not directory.name.isdigit()
-                or int(directory.name) >= min_revision or not directory.is_dir()
-                or directory.is_symlink()):
+        if (
+            not directory.name.isascii()
+            or not directory.name.isdigit()
+            or int(directory.name) >= min_revision
+            or not directory.is_dir()
+            or directory.is_symlink()
+        ):
             continue
         for session in directory.iterdir():
-            if not SESSION_RE.fullmatch(session.name) or not session.is_dir() or session.is_symlink():
+            if (
+                not SESSION_RE.fullmatch(session.name)
+                or not session.is_dir()
+                or session.is_symlink()
+            ):
                 continue
             try:
                 for path in session.iterdir():
-                    if (path.suffix in {".pt", ".tmp"} and re.fullmatch(r"[0-9a-f]{32}", path.stem)
-                            and path.is_file() and not path.is_symlink()):
+                    if (
+                        path.suffix in {".pt", ".tmp"}
+                        and re.fullmatch(r"[0-9a-f]{32}", path.stem)
+                        and path.is_file()
+                        and not path.is_symlink()
+                    ):
                         path.unlink(missing_ok=True)
                 session.rmdir()
             except OSError as error:
-                logger.debug("Deferred rollout spool cleanup for %s: %s", session, error)
+                logger.debug(
+                    "Deferred rollout spool cleanup for %s: %s", session, error
+                )
         try:
             directory.rmdir()
         except OSError:
@@ -56,7 +70,9 @@ def collect_rollout_hidden(trainer, batch, metrics):
 
     step = int(trainer.global_steps)
     root = Path(os.environ[CAPTURE_DIR_ENV])
-    history = int(trainer._speco_drafter_training_config().get("sample_last_n_steps", 4))
+    history = int(
+        trainer._speco_drafter_training_config().get("sample_last_n_steps", 4)
+    )
     min_version = max(1, step - history)
     discard_expired_windows(root, min_version - 1)
     revision_dirs = [root / str(rev) for rev in range(step - 1, min_version - 2, -1)]
@@ -68,24 +84,47 @@ def collect_rollout_hidden(trainer, batch, metrics):
     sessions = padded.non_tensor_batch.get(SESSION_KEY, [])
     owners = int(trainer._speco_owner_bucket_count() or 1)
     prompt_width = padded.batch["prompts"].size(1)
-    window = trainer._speco_oldlogprob_window_train_rows(trainer._speco_drafter_training_config())
+    window = trainer._speco_oldlogprob_window_train_rows(
+        trainer._speco_drafter_training_config()
+    )
     width = 5120
     samples, paths, bucket = [], [], []
     visited = set()
     for i, session in enumerate(sessions):
-        if not isinstance(session, str) or not SESSION_RE.fullmatch(session) or session in visited:
+        if (
+            not isinstance(session, str)
+            or not SESSION_RE.fullmatch(session)
+            or session in visited
+        ):
             continue
         row_mask = padded.batch["attention_mask"][i].bool()
         ids = padded.batch["input_ids"][i][row_mask].cpu()
-        response_mask = padded.batch["response_mask"][i][row_mask[prompt_width:]].bool().cpu()
-        mask = torch.cat((torch.zeros(ids.numel() - response_mask.numel(), dtype=torch.bool), response_mask))
-        candidates = (path for directory in revision_dirs for path in sorted((directory / session).glob("*.pt")))
+        response_mask = (
+            padded.batch["response_mask"][i][row_mask[prompt_width:]].bool().cpu()
+        )
+        mask = torch.cat(
+            (
+                torch.zeros(ids.numel() - response_mask.numel(), dtype=torch.bool),
+                response_mask,
+            )
+        )
+        candidates = (
+            path
+            for directory in revision_dirs
+            for path in sorted((directory / session).glob("*.pt"))
+        )
         for path in candidates:
             try:
                 data = torch.load(path, weights_only=True, map_location="cpu")
                 item = verified_sample(
-                    data, ids, mask, session=session, step=step, rows=window,
-                    width=width, min_version=min_version,
+                    data,
+                    ids,
+                    mask,
+                    session=session,
+                    step=step,
+                    rows=window,
+                    width=width,
+                    min_version=min_version,
                 )
             except (OSError, RuntimeError, ValueError):
                 logger.exception("Could not read rollout hidden window %s", path)
@@ -106,9 +145,13 @@ def collect_rollout_hidden(trainer, batch, metrics):
         return
 
     payload = trainer._speco_get_drafter_scheduler().prepare_collection_payload(
-        source=DrafterCollectionSource.ROLLOUT, samples=samples, owners=bucket,
-        owner_count=owners, dispatch_bucket_count=trainer._speco_dispatch_bucket_count(),
-        raw_samples=len(samples), collection_id=plan.collection_id,
+        source=DrafterCollectionSource.ROLLOUT,
+        samples=samples,
+        owners=bucket,
+        owner_count=owners,
+        dispatch_bucket_count=trainer._speco_dispatch_bucket_count(),
+        raw_samples=len(samples),
+        collection_id=plan.collection_id,
     )
     outcome = trainer._speco_execute_collection(plan, payload)
     trainer._speco_last_collected_samples = outcome.collected_samples

@@ -85,6 +85,7 @@ from verl_speco.trainer.scheduler.collection_strategy import SyncCollectionStrat
 from verl_speco.trainer.scheduler.collection_adapter import (
     DrafterCollectionAdapter,
     OldLogProbCollectionAdapter,
+    RolloutCollectionAdapter,
     SGLangCollectionAdapter,
 )
 from verl_speco.trainer.scheduler.training_outcome import TrainingOutcome
@@ -257,6 +258,7 @@ class DrafterScheduler:
         ] = {
             DrafterCollectionSource.SGLANG: SGLangCollectionAdapter(),
             DrafterCollectionSource.OLD_LOGPROB: OldLogProbCollectionAdapter(),
+            DrafterCollectionSource.ROLLOUT: RolloutCollectionAdapter(),
         }
         self.rollout_idle_execution_strategy = RolloutIdleWorkerExecutionStrategy()
         self._idle_workers: dict[str, _IdleWorkerState] = {}

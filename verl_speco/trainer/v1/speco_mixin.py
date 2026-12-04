@@ -1453,6 +1453,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         result.meta_info["speco_v1_padding_rows"] = sum(padding)
         result.non_tensor_batch["_specopd_padding"] = np.asarray(padding, dtype=bool)
         for key in (
+            "_speco_rollout_hidden_session",
             PROPOSAL_KEY,
             "_verl_request_mean_accept_len",
             TRACE_KEY,
@@ -1554,6 +1555,18 @@ class SpecoV1Mixin(V1BubbleMixin):
                 self._speco_observe_rollout_evidence(evidence, policy.drafter_version)
             self._speco_v1_evidence_step = self.global_steps
             metrics.update(self._speco_freeze_metrics())
+        if self._speco_online_enabled_from_config(
+            self.config
+        ) and self._speco_drafter_training_config().get(
+            "collect_hidden_states_from_rollout", False
+        ):
+            from verl_speco.trainer.v1.online_rollout_ingest import (
+                collect_rollout_hidden,
+            )
+
+            if int(getattr(self, "local_trigger_step", 0)) == 0:
+                collect_rollout_hidden(self, batch, metrics)
+            return super()._compute_old_log_prob(batch, metrics)
         if not self._speco_oldlogprob_collection_enabled():
             return super()._compute_old_log_prob(batch, metrics)
 

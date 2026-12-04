@@ -97,6 +97,9 @@ def exercise_history(device, mesh=None):
     trainer.record_training_timing = lambda *_: None
     trainer.batch_size = 20
     trainer.dspark_history_window = 4
+    trainer.config = SimpleNamespace(
+        rollout=SimpleNamespace(drafter=SimpleNamespace(training={}))
+    )
     trainer._dspark_history_micro_batches = 0
     trainer._dspark_history_selected_samples = 0
     trainer._dspark_history_prepared_samples = 0
