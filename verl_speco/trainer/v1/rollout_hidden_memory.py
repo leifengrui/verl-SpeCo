@@ -27,7 +27,7 @@ FIELDS = ("hidden_states", "input_ids", "next_token_ids", "present")
 DTYPES = {"bfloat16", "int32", "int64", "bool"}
 
 
-def write_window(path, metadata, payload):
+def write_window(path, metadata, payload, *, flush=True):
     fields, views, size = {}, [], HEADER_BYTES
     for name in FIELDS:
         tensor = payload[name]
@@ -61,7 +61,8 @@ def write_window(path, metadata, payload):
                 shared[4 : 4 + len(header)] = header
                 for offset, view in views:
                     shared[offset : offset + view.nbytes] = view
-                shared.flush()
+                if flush:
+                    shared.flush()
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)

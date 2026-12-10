@@ -6065,6 +6065,15 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         )
 
         capture_config = _load_env_drafter_config()
+        training_config = capture_config.get("training") or {}
+        if training_config.get("collect_hidden_states_from_rollout", False):
+            from verl_speco.integration.vllm_rolling_window_capture import (
+                install_rolling_window_capture,
+            )
+
+            install_rolling_window_capture(
+                node_local=bool(training_config.get("rollout_hidden_node_local", False))
+            )
         if enabled(capture_config):
             if str(capture_config.get("speculative_algorithm", "")).upper() == "DSPARK":
                 patch_vllm_dspark_registry_aliases()
@@ -6152,6 +6161,11 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         if callable(_orig_sleep):
 
             def _speco_sleep_hook(*args, **kwargs):
+                runner = getattr(instance, "model_runner", None)
+                collector = getattr(runner, "_speco_online_rollout_collector", None)
+                drain = getattr(collector, "drain", None)
+                if callable(drain):
+                    drain()
                 level = kwargs.get("level", args[0] if args else 1)
                 if int(level) == 2:
                     saved = instance._speco_prepare_draft_for_sleep(level)

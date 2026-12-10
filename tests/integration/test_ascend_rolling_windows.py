@@ -188,3 +188,111 @@ def test_node_local_window_validation_overlaps_oldlogprob(monkeypatch, actor_err
         assert trainer._compute_old_log_prob(batch, metrics) is batch
         assert events == ["start_validation", "actor", "commit"]
         assert "timing_s/green_oldlogprob_actor" in metrics
+
+
+@pytest.mark.parametrize("legacy_runner", [False, True])
+def test_rolling_window_worker_hooks_capture_once(monkeypatch, legacy_runner):
+    import sys
+    from types import ModuleType
+
+    from verl_speco.integration import vllm_rolling_window_capture as capture
+    from verl_speco.trainer.v1.rollout_hidden_sample import REQUEST_KEY
+
+    class Runner:
+        def add_requests(self, scheduler_output):
+            return scheduler_output
+
+        def _remove_request(self, request_id):
+            return request_id
+
+        def sample_tokens(self):
+            self.execute_model_state = None
+            return self.sample()
+
+        def sample(self):
+            return SimpleNamespace(sampled_token_ids="sampled"), [1], [0]
+
+    gpu = ModuleType("vllm.v1.worker.gpu")
+    gpu.model_runner = SimpleNamespace(GPUModelRunner=Runner)
+    gpu.speco_rollout_hidden_collect = SimpleNamespace(call=None)
+    gpu.model_runner._speco_capture_online = legacy_runner
+    monkeypatch.setitem(sys.modules, gpu.__name__, gpu)
+    events = []
+
+    def record(runner, method, *inputs, flush):
+        events.append((method, inputs, flush))
+        if method == "register":
+            runner._speco_online_rollout_collector = SimpleNamespace(
+                done=False, metadata={"request": inputs[0]}
+            )
+
+    monkeypatch.setattr(capture, "_capture", record)
+    capture.install_rolling_window_capture(node_local=True)
+    capture.install_rolling_window_capture(node_local=True)
+
+    runner = Runner()
+    request = SimpleNamespace(
+        sampling_params=SimpleNamespace(
+            extra_args={
+                REQUEST_KEY: ("session", 0),
+            }
+        )
+    )
+    scheduler = SimpleNamespace(scheduled_new_reqs=[request])
+    if legacy_runner:
+        # The existing source hook will look up this function on every call.
+        assert runner.add_requests(scheduler) is scheduler
+        assert not events
+        gpu.speco_rollout_hidden_collect.call(runner, "register", request)
+        assert events == [("register", (request,), False)]
+    else:
+        original_state = SimpleNamespace(
+            input_batch="batch", hidden_states="hidden", aux_hidden_states="aux"
+        )
+        runner.execute_model_state = original_state
+        assert runner.add_requests(scheduler) is scheduler
+        runner._speco_online_draft_revision = 2
+        assert runner.sample_tokens()[0].sampled_token_ids == "sampled"
+        assert runner._remove_request("request") == "request"
+        assert events == [
+            ("register", (request,), False),
+            ("run", ("batch", "hidden", "aux", "sampled", [1], [0], 2), False),
+            ("forget", ("request",), False),
+        ]
+        assert runner._speco_rolling_execution_state is None
+
+
+def test_exported_rolling_window_preserves_prefill_and_drops_rejected_rows(tmp_path):
+    from contextlib import nullcontext
+
+    from verl_speco.integration import vllm_rolling_window_capture as capture
+    from verl_speco.trainer.v1.rollout_hidden_memory import read_window
+
+    ids = torch.arange(21, dtype=torch.int32)
+    values = torch.arange(20, dtype=torch.bfloat16).unsqueeze(-1)
+    window = capture.PrefixWindow(0, 20, 4, (values,), ids, ids)
+    window.add_prefill(0, ids[:2], (values[:2],))
+    for start in range(2, 20, 4):
+        end = min(start + 4, 20)
+        rejected = int(end == 20)
+        window.add(
+            torch.arange(start, end),
+            end - start - rejected,
+            rejected,
+            ids[start:end],
+            ids[start + 1 : end + 1],
+            (values[start:end],),
+        )
+    exporter = object.__new__(capture.WindowExporter)
+    exporter.device = torch.device("cpu")
+    exporter.device_module = SimpleNamespace(device=lambda _: nullcontext())
+    exporter.copy_done = SimpleNamespace(synchronize=lambda: None)
+    exporter.host = window.payload()
+    exporter.flush = False
+    output = tmp_path / "window.shm"
+    exporter._finish(output, {"start_position": 0, "prompt_length": 2})
+    data = read_window(output)
+    assert data["input_ids"].tolist() == list(range(19))
+    assert data["next_token_ids"].tolist() == [-1, -1] + list(range(3, 20))
+    assert torch.equal(data["hidden_states"][0], values[:19])
+    assert data["present"].all()
