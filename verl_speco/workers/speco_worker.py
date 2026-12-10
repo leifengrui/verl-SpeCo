@@ -1785,7 +1785,11 @@ class SpecoWorker(Worker):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def set_global_step(
-        self, global_step: int, opd_drafter_revision: int | None = None
+        self,
+        global_step: int,
+        opd_drafter_revision: int | None = None,
+        *,
+        report_rollout_windows: bool = False,
     ):
         if (
             not self.enable_drafter
@@ -1797,11 +1801,14 @@ class SpecoWorker(Worker):
             return
         if opd_drafter_revision is not None:
             self.trainer.opd_drafter_revision = opd_drafter_revision
-        if self.last_global_step == global_step:
-            return
-        self.last_global_step = global_step
-        self.trainer.clear_pending_publish_state_dict()
-        self.trainer.increment_rl_step(global_step)
+        if self.last_global_step != global_step:
+            self.last_global_step = global_step
+            self.trainer.clear_pending_publish_state_dict()
+            self.trainer.increment_rl_step(global_step)
+        if report_rollout_windows:
+            return self.replica_rank, self.trainer.get_training_data_stats()[
+                "eligible_samples"
+            ]
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(

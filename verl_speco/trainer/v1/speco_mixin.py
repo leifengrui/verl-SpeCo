@@ -2173,6 +2173,7 @@ class SpecoV1Mixin(V1BubbleMixin):
         )
         for key in (
             *rollout_fields,
+            "_speco_rollout_hidden_session",
             PROPOSAL_KEY,
             "_verl_request_mean_accept_len",
             TRACE_KEY,
@@ -2387,6 +2388,14 @@ class SpecoV1Mixin(V1BubbleMixin):
             self.config.actor_rollout_ref.rollout.get("drafter", {}).get("training", {})
             or {}
         )
+        if reference_training.get("collect_hidden_states_from_rollout", False):
+            from verl_speco.trainer.v1.online_rollout_ingest import (
+                collect_rollout_hidden,
+            )
+
+            if int(getattr(self, "local_trigger_step", 0)) == 0:
+                collect_rollout_hidden(self, batch, metrics)
+            return super()._compute_old_log_prob(batch, metrics)
         parent_computed = rollout_reference_enabled(reference_training)
         parent_result = batch if _reference_resume else None
         if parent_computed and not _reference_resume:

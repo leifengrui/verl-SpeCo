@@ -7035,6 +7035,9 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         self._speco_draft_runtime_revision = (
             int(getattr(self, "_speco_draft_runtime_revision", 0) or 0) + 1
         )
+        runner = getattr(self, "model_runner", None)
+        if runner is not None and os.getenv("SPECO_ONLINE_ROLLOUT_HIDDEN_DIR"):
+            runner._speco_online_draft_revision = self._speco_draft_runtime_revision
         logger.warning(
             "SPECO committed online drafter revision=%d loaded_params=%d "
             "buckets=%d payload_bytes=%d receive_s=%.6f callback_submit_s=%.6f "
