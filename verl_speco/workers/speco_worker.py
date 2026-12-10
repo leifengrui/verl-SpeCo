@@ -4051,6 +4051,7 @@ class SpecoWorker(Worker):
         try:
             from verl_speco.integration.rollout_publish import _get_nested
             from verl_speco.trainer.gpu_transfer import gpu_transfer_enabled
+            from verl_speco.trainer.standalone_resume import parse_bool_setting
 
             training_cfg = _get_nested(
                 getattr(self, "config", None), ("rollout", "drafter", "training"), None
@@ -4062,7 +4063,9 @@ class SpecoWorker(Worker):
             ) or (
                 device == "npu"
                 and training_cfg is not None
-                and bool(training_cfg.get("npu_publish_numpy_transport", False))
+                and parse_bool_setting(
+                    training_cfg.get("npu_publish_numpy_transport"), default=False
+                )
             )
             wire = None
             wire_bytes = None
