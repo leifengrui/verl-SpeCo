@@ -18,20 +18,19 @@ import os
 import re
 from collections import Counter
 from pathlib import Path
+from time import perf_counter
 
-import ray
 import torch
 
 from verl_speco.trainer.scheduler.schedule_types import DrafterCollectionSource
-from verl_speco.trainer.v1.rollout_hidden_memory import read_window
 from verl_speco.trainer.v1.rollout_hidden_sample import (
     CAPTURE_DIR_ENV,
     SESSION_KEY,
     SESSION_RE,
     WINDOWS_PER_SESSION,
-    verified_sample,
 )
 
+from verl_speco.trainer.v1.rollout_window_spool import get_spool
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +93,12 @@ def _retained_windows_by_owner(replies, owners):
 
 
 def collect_rollout_hidden(trainer, batch, metrics):
+    for _ in prefetch_rollout_hidden(trainer, batch, metrics):
+        pass
+
+
+def prefetch_rollout_hidden(trainer, batch, metrics):
+    """Yield after starting validation so Actor old-logprob can run in parallel."""
     plan = trainer._speco_plan_drafter_collection(DrafterCollectionSource.ROLLOUT)
     metrics.update(plan.metrics())
     trainer._speco_last_collected_samples = 0
@@ -106,8 +111,10 @@ def collect_rollout_hidden(trainer, batch, metrics):
     training = trainer._speco_drafter_training_config()
     history = int(training.get("sample_last_n_steps", 4))
     min_version = max(1, step - history)
-    discard_expired_windows(root, min_version - 1)
-    revision_dirs = [root / str(rev) for rev in range(step - 1, min_version - 2, -1)]
+    mode = "ray" if training.get("rollout_hidden_node_local", False) else "efs"
+    spool = get_spool(trainer, root, mode, metrics)
+    spool.expire(min_version - 1)
+    revisions = list(range(step - 1, min_version - 2, -1))
     quota = 10
     if (
         int(training["training_interval_steps"]) != 2
@@ -133,7 +140,7 @@ def collect_rollout_hidden(trainer, batch, metrics):
     metrics["drafter/rollout_hidden_update_cap_per_replica"] = quota
     for owner, count in enumerate(retained):
         metrics[f"drafter/rollout_hidden_retained_owner_{owner}"] = count
-    if not any(room) or not any(path.is_dir() for path in revision_dirs):
+    if not any(room):
         metrics["drafter/rollout_hidden_collected"] = 0
         return
     _, padded = trainer._speco_v1_batch_data(batch)
@@ -151,17 +158,17 @@ def collect_rollout_hidden(trainer, batch, metrics):
     # Try one valid window from each trajectory before admitting a second.
     by_slot: list[list[tuple]] = [[] for _ in range(WINDOWS_PER_SESSION)]
     visited = set()
-    checked_sessions = set()
+    trajectories = {}
     reject_reasons = Counter()
     spool_sessions = 0
+    started = perf_counter()
     for i, session in enumerate(sessions):
         if (
             not isinstance(session, str)
             or not SESSION_RE.fullmatch(session)
-            or session in checked_sessions
+            or session in trajectories
         ):
             continue
-        checked_sessions.add(session)
         row_mask = padded.batch["attention_mask"][i].bool()
         ids = padded.batch["input_ids"][i][row_mask].cpu()
         response_mask = (
@@ -173,40 +180,28 @@ def collect_rollout_hidden(trainer, batch, metrics):
                 response_mask,
             )
         )
-        candidates = [
-            path
-            for directory in revision_dirs
-            for path in sorted((directory / session).glob("*.shm"))
-        ]
+        trajectories[session] = ids, mask
+    matches = spool.index(revisions, list(trajectories))
+    metrics["timing_s/green_spool_index"] = perf_counter() - started
+    started = perf_counter()
+    verification = spool.begin_verify(
+        matches, trajectories, (step, window, width, min_version)
+    )
+    yield
+    wait_started = perf_counter()
+    validated = spool.finish_verify(verification)
+    metrics["timing_s/green_spool_verify"] = perf_counter() - started
+    metrics["timing_s/green_spool_verify_tail"] = perf_counter() - wait_started
+    for session in trajectories:
+        candidates = matches.get(session, ())
         spool_sessions += bool(candidates)
         spans = []
         for path in candidates:
-            try:
-                data = read_window(path)
-                try:
-                    item, reason = verified_sample(
-                        data,
-                        ids,
-                        mask,
-                        session=session,
-                        step=step,
-                        rows=window,
-                        width=width,
-                        min_version=min_version,
-                    )
-                    if item is not None:
-                        window_start = data["start_position"]
-                finally:
-                    del data
-            except (OSError, RuntimeError, ValueError):
-                reject_reasons["read_error"] += 1
-                logger.exception("Could not read rollout hidden window %s", path)
-                continue
+            entry, node = path
+            item, reason, window_start = validated[node][entry]
             if item is None:
                 reject_reasons[reason] += 1
                 continue
-            # Keep the selection metadata only. Hidden remains in the spool.
-            del item["hidden_states"]
             # Shared prefixes are fine. Deduplicate overlapping supervision
             # from retries by using the sampled response interval.
             start = int(item["_speco_global_sample_id"].rsplit(":", 2)[-2])
@@ -228,7 +223,8 @@ def collect_rollout_hidden(trainer, batch, metrics):
         trainer, "_speco_rollout_owner_cursor", (None, 0)
     )
     first_owner = next_owner if step % 2 == 0 and previous_step == step - 1 else 0
-    samples, paths, bucket = [], [], []
+    samples, paths, bucket, pending = [], [], [], []
+    started = perf_counter()
     admitted_sessions = Counter()
     admitted_starts = []
     counts = [0] * owners
@@ -257,29 +253,24 @@ def collect_rollout_hidden(trainer, batch, metrics):
         )
         item["source_replica_rank"] = routing
         item["replica_rank"] = routing
-        # Spool files are immutable after the writer publishes them by rename.
-        hidden = read_window(path)["hidden_states"][
-            :, hidden_start : hidden_start + length - 1
-        ]
-        item["hidden_states_ref"] = ray.put(
-            hidden.transpose(0, 1).reshape(1, length - 1, -1)
-        )
-        del hidden
+        item["hidden_states_ref"] = spool.queue(path, hidden_start, length - 1, pending)
         counts[routing] += 1
         tokens[routing] += length
         samples.append(item)
-        admitted_sessions[path.parent.name] += 1
+        admitted_sessions[path[0][-1]] += 1
         admitted_starts.append(int(item["_speco_global_sample_id"].rsplit(":", 2)[-2]))
         paths.append(path)
         bucket.append(routing)
     metrics["drafter/rollout_hidden_collected"] = 0
     metrics["drafter/rollout_hidden_candidates"] = len(candidates)
+    spool.finish(pending)
+    metrics["timing_s/green_spool_publish_refs"] = perf_counter() - started
     metrics["drafter/rollout_hidden_distinct_sessions"] = len(visited)
     metrics["drafter/rollout_hidden_spool_sessions"] = spool_sessions
     logger.warning(
         "SPECO prefix ingest step=%d eligible_sessions=%d spool_sessions=%d verified=%d admitted=%s reject=%s",
         step,
-        len(checked_sessions),
+        len(trajectories),
         spool_sessions,
         len(candidates),
         counts,
@@ -329,5 +320,4 @@ def collect_rollout_hidden(trainer, batch, metrics):
         counts = Counter(bucket)
         for owner in range(owners):
             metrics[f"drafter/rollout_hidden_collected_owner_{owner}"] = counts[owner]
-        for path in paths:
-            path.unlink(missing_ok=True)
+        spool.remove(paths)

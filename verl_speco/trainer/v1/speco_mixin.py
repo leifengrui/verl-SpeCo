@@ -2390,12 +2390,28 @@ class SpecoV1Mixin(V1BubbleMixin):
             or {}
         )
         if reference_training.get("collect_hidden_states_from_rollout", False):
+            if int(getattr(self, "local_trigger_step", 0)) != 0:
+                return super()._compute_old_log_prob(batch, metrics)
             from verl_speco.trainer.v1.online_rollout_ingest import (
                 collect_rollout_hidden,
+                prefetch_rollout_hidden,
             )
 
-            if int(getattr(self, "local_trigger_step", 0)) == 0:
-                collect_rollout_hidden(self, batch, metrics)
+            if reference_training.get("rollout_hidden_node_local", False):
+                from contextlib import closing
+
+                with closing(
+                    prefetch_rollout_hidden(self, batch, metrics)
+                ) as collection:
+                    next(collection, None)
+                    actor_started = time.perf_counter()
+                    result = super()._compute_old_log_prob(batch, metrics)
+                    metrics["timing_s/green_oldlogprob_actor"] = (
+                        time.perf_counter() - actor_started
+                    )
+                    next(collection, None)
+                    return result
+            collect_rollout_hidden(self, batch, metrics)
             return super()._compute_old_log_prob(batch, metrics)
         parent_computed = rollout_reference_enabled(reference_training)
         parent_result = batch if _reference_resume else None

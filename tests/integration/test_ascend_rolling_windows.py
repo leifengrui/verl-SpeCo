@@ -21,6 +21,7 @@ import torch
 from verl_speco.trainer.scheduler import DrafterScheduler
 from verl_speco.trainer.scheduler.schedule_types import DrafterCollectionSource
 from verl_speco.trainer.v1 import online_rollout_ingest as ingest
+from verl_speco.trainer.v1 import rollout_window_spool as spool
 from verl_speco.trainer.v1.rollout_hidden_sample import token_digest, verified_sample
 
 
@@ -58,13 +59,13 @@ def test_rolling_windows_preserve_late_positions_and_admit_one_per_session_first
     duplicate = tmp_path / "1" / sessions[0] / f"{1:032x}.shm"
     payloads[duplicate] = payloads[tmp_path / "1" / sessions[0] / f"{0:032x}.shm"]
     monkeypatch.setenv("SPECO_ONLINE_ROLLOUT_HIDDEN_DIR", str(tmp_path))
-    monkeypatch.setattr(ingest, "read_window", payloads.__getitem__)
+    monkeypatch.setattr(spool, "read_window", payloads.__getitem__)
     monkeypatch.setattr(
-        ingest,
+        spool,
         "verified_sample",
         lambda *args, **kwargs: verified_sample(*args, **{**kwargs, "width": 1}),
     )
-    monkeypatch.setattr(ingest.ray, "put", lambda value: value)
+    monkeypatch.setattr(spool.ray, "put", lambda value: value)
     batch = SimpleNamespace(
         non_tensor_batch={"_speco_rollout_hidden_session": sessions},
         batch={
@@ -138,3 +139,52 @@ def test_rolling_window_rejects_versions_outside_last_n(revision):
         min_version=2,
     )
     assert item is None and reason == "revision"
+
+
+@pytest.mark.parametrize("actor_error", [False, True])
+def test_node_local_window_validation_overlaps_oldlogprob(monkeypatch, actor_error):
+    from verl_speco.trainer.v1.speco_mixin import SpecoV1Mixin, specopd_adapter
+
+    events = []
+    monkeypatch.setattr(specopd_adapter, "enabled", lambda _: False)
+
+    def prefetch(trainer, batch, metrics):
+        events.append("start_validation")
+        yield
+        events.append("commit")
+
+    monkeypatch.setattr(ingest, "prefetch_rollout_hidden", prefetch)
+
+    class Upstream:
+        def _compute_old_log_prob(self, batch, metrics):
+            events.append("actor")
+            if actor_error:
+                raise RuntimeError("Actor failed")
+            return batch
+
+    class Trainer(SpecoV1Mixin, Upstream):
+        pass
+
+    trainer = Trainer()
+    trainer.config = SimpleNamespace(
+        actor_rollout_ref=SimpleNamespace(
+            rollout={
+                "drafter": {
+                    "training": {
+                        "collect_hidden_states_from_rollout": True,
+                        "rollout_hidden_node_local": True,
+                    }
+                },
+            }
+        )
+    )
+    batch = object()
+    metrics = {}
+    if actor_error:
+        with pytest.raises(RuntimeError, match="Actor failed"):
+            trainer._compute_old_log_prob(batch, metrics)
+        assert events == ["start_validation", "actor"]
+    else:
+        assert trainer._compute_old_log_prob(batch, metrics) is batch
+        assert events == ["start_validation", "actor", "commit"]
+        assert "timing_s/green_oldlogprob_actor" in metrics
